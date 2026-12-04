@@ -53,7 +53,7 @@ configuration mistake — see [Base URL rules](#base-url-rules).
 | `openrouter` | `https://openrouter.ai/api/v1` | `typesafe-system-one` | `typesafe/jev-1.14` |
 | `cloudflare-workers-ai` | `https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai` | `cloudflare-workers-ai-system-one` | `typesafe/jev` |
 | `vercel-ai-gateway` | `https://ai-gateway.vercel.sh/typesafe/v1` | `typesafe-system-one` | `typesafe-ai/jev-1.14.0` |
-| `opencode` | `https://opencode.ai/inference/v1` | `typesafe-system-one` | `jev-1.13` |
+| `opencode` | `https://opencode.ai/inference/v1` | `typesafe-system-one` | `jev-1.14` |
 
 Built-in providers need only credentials — no `models.json` entry. Self-hosted endpoints (Laya,
 Bespoke Nimble, llama.cpp decision models) and third-party System One gateways use the custom
