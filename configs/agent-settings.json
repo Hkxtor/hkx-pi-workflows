@@ -12,7 +12,10 @@
     "npm:@juicesharp/rpiv-i18n",
     "npm:@narumitw/pi-plan-mode",
     "npm:@narumitw/pi-goal",
-    "npm:context-mode",
+    {
+      "source": "npm:context-mode",
+      "extensions": []
+    },
     "npm:pi-subagents",
     "npm:@narumitw/pi-lsp",
     "npm:pi-tool-display",
