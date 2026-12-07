@@ -1,17 +1,27 @@
 /**
  * Platform-default regression for mergeAgentSettings: on a Windows install
  * (platform === "win32") the operator's ~/.pi/agent/settings.json should gain
- * sensible machine-local defaults — PowerShell 7 as the shell, a pi-native
- * default tool list, and per-agent `subagents.agentOverrides` tool lists
- * derived from the installed hkx agents — but ONLY when the operator has not
- * already set them (seed-if-missing, same contract as the rpiv-advisor /
- * pi-tool-display overlays). On any other platform, or when the operator
- * already configured the keys, nothing is injected.
+ * sensible machine-local defaults — PowerShell 7 as the shell and a pi-native
+ * default tool list — but ONLY when the operator has not already set them
+ * (seed-if-missing, same contract as the rpiv-advisor / pi-tool-display
+ * overlays). On any other platform, or when the operator already configured
+ * the keys, nothing is injected.
+ *
+ * Per-agent `subagents.agentOverrides` follow a DIFFERENT contract: the hkx
+ * agents are package-owned, so their `tools` list is refreshed from the agent
+ * frontmatter on every install (bash -> powershell on win32), new entries are
+ * created only on win32, and `hkx.*` entries whose agent definition is gone are
+ * pruned. A stale tool name is a hard failure — pi-subagents treats `tools` as
+ * a strict allowlist, so a leftover `ctx_search` fails the child run with
+ * "child tools were unavailable". Non-`hkx.` keys are never touched.
+ *
+ * `subagents.agentOverridesByProvider.<provider>` is pruned under the same
+ * package-ownership rule but is never written to: per-role model/thinking pins
+ * live there, and a tool list does not depend on the provider.
  *
  * The subagent overrides are scanned from the agent dir (not hard-coded role
- * names like scout/worker): each agent keeps its own declared tools with the
- * native `bash` shell swapped for `powershell`. Tests pass a temp agent dir
- * via options.agentsDir to exercise the scan.
+ * names like scout/worker). Tests pass a temp agent dir via options.agentsDir
+ * to exercise the scan.
  *
  * These defaults are deliberately NOT versioned in configs/agent-settings.json
  * (validate.mjs rejects shellPath as a managed machine-local key); they come
@@ -312,26 +322,39 @@ const AGENT_DIR = await writeAgentDir({
 }
 
 // ---------------------------------------------------------------------------
-// W6: win32 + dest already sets hkx.planner.tools -> that runtime key keeps
-// the operator's list, hkx.reviewer (unset) is still seeded from the agent dir.
+// W6: win32 + dest already sets hkx.planner.tools -> the package-owned list is
+// REFRESHED from the frontmatter. A hand-edited list must not outlive a
+// frontmatter change: pi-subagents treats `tools` as a strict allowlist, so a
+// name the agent can no longer load fails the run. Fields other than `tools`
+// on that entry are preserved.
 // ---------------------------------------------------------------------------
 {
 	const destContent = JSON.stringify({
 		subagents: {
 			agentOverrides: {
-				"hkx.planner": { tools: ["read", "powershell", "custom-planner"] },
+				"hkx.planner": {
+					tools: ["read", "powershell", "ctx_search"],
+					model: "keep/me",
+				},
 			},
 		},
 	});
 	const { threw, ret, out } = await runCase("win32", destContent, AGENT_DIR);
 	const overrides = out?.subagents?.agentOverrides;
 	check(
-		"W6: win32 preserves operator hkx.planner tools",
+		"W6: win32 refreshes package-owned hkx.planner tools",
 		threw === null &&
 			Array.isArray(overrides?.["hkx.planner"]?.tools) &&
-			overrides["hkx.planner"].tools.length === 3 &&
-			overrides["hkx.planner"].tools[2] === "custom-planner",
+			overrides["hkx.planner"].tools.length === 8 &&
+			overrides["hkx.planner"].tools.includes("powershell") &&
+			overrides["hkx.planner"].tools.includes("intercom") &&
+			!overrides["hkx.planner"].tools.includes("ctx_search"),
 		`hkx.planner=${JSON.stringify(overrides?.["hkx.planner"])} threw=${String(threw)}`,
+	);
+	check(
+		"W6: win32 keeps non-tools fields on a refreshed entry",
+		overrides?.["hkx.planner"]?.model === "keep/me",
+		`hkx.planner=${JSON.stringify(overrides?.["hkx.planner"])}`,
 	);
 	check(
 		"W6: win32 still seeds hkx.reviewer from agent dir",
@@ -348,8 +371,8 @@ const AGENT_DIR = await writeAgentDir({
 }
 
 // ---------------------------------------------------------------------------
-// W7: win32 + dest already sets ALL agent runtime tools -> all preserved, and
-// an unrelated agent override (custom-extra) is left untouched.
+// W7: win32 + dest already sets ALL agent runtime tools -> every package-owned
+// list is refreshed, and a non-hkx override (custom-extra) is left untouched.
 // ---------------------------------------------------------------------------
 {
 	const destContent = JSON.stringify({
@@ -364,13 +387,13 @@ const AGENT_DIR = await writeAgentDir({
 	const { threw, ret, out } = await runCase("win32", destContent, AGENT_DIR);
 	const overrides = out?.subagents?.agentOverrides;
 	check(
-		"W7: win32 preserves all operator tool lists",
+		"W7: win32 refreshes every package-owned tool list",
 		threw === null &&
 			Array.isArray(overrides?.["hkx.planner"]?.tools) &&
 			Array.isArray(overrides?.["hkx.reviewer"]?.tools) &&
-			overrides["hkx.planner"].tools.length === 1 &&
-			overrides["hkx.reviewer"].tools.length === 2 &&
-			overrides["hkx.reviewer"].tools[1] === "write",
+			overrides["hkx.planner"].tools.length === 8 &&
+			overrides["hkx.reviewer"].tools.length === 4 &&
+			overrides["hkx.reviewer"].tools.includes("powershell"),
 		`overrides=${JSON.stringify(overrides)} threw=${String(threw)}`,
 	);
 	check(
@@ -421,6 +444,283 @@ for (const plat of ["linux", "darwin"]) {
 		out?.subagents === undefined,
 		`subagents=${JSON.stringify(out?.subagents)}`,
 	);
+}
+
+// ---------------------------------------------------------------------------
+// W10: win32 + a retired hkx.* key (no agent definition any more) -> pruned,
+// while non-hkx keys survive. This is the failure that used to persist a
+// removed agent's tool list forever, and the `ctx_search` class of stale tool
+// with it.
+// ---------------------------------------------------------------------------
+{
+	const destContent = JSON.stringify({
+		subagents: {
+			agentOverrides: {
+				"hkx.retired-agent": { tools: ["read", "ctx_search"] },
+				"custom-extra": { tools: ["read"] },
+				scout: { tools: ["read", "grep"] },
+			},
+		},
+	});
+	const { threw, ret, out } = await runCase("win32", destContent, AGENT_DIR);
+	const overrides = out?.subagents?.agentOverrides;
+	check(
+		"W10: win32 prunes retired hkx.* overrides",
+		threw === null &&
+			isPlainObjectLocal(overrides) &&
+			overrides["hkx.retired-agent"] === undefined,
+		`overrides=${JSON.stringify(overrides)} threw=${String(threw)}`,
+	);
+	check(
+		"W10: win32 prunes only the hkx.* namespace",
+		Array.isArray(overrides?.["custom-extra"]?.tools) &&
+			Array.isArray(overrides?.scout?.tools) &&
+			overrides.scout.tools.length === 2,
+		`overrides=${JSON.stringify(overrides)}`,
+	);
+	check(
+		"W10: win32 still reports success after pruning",
+		ret === true,
+		`ret=${JSON.stringify(ret)}`,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// W11: empty/failed agent scan -> existing overrides are NOT pruned. A missing
+// agent dir must never be read as "every agent was retired".
+// ---------------------------------------------------------------------------
+{
+	const emptyDir = await writeAgentDir({});
+	const destContent = JSON.stringify({
+		subagents: {
+			agentOverrides: {
+				"hkx.retired-agent": { tools: ["read"] },
+			},
+		},
+	});
+	const { threw, ret, out } = await runCase("win32", destContent, emptyDir);
+	const overrides = out?.subagents?.agentOverrides;
+	check(
+		"W11: empty agent dir does not prune existing overrides",
+		threw === null &&
+			Array.isArray(overrides?.["hkx.retired-agent"]?.tools),
+		`overrides=${JSON.stringify(overrides)} threw=${String(threw)}`,
+	);
+	check(
+		"W11: empty agent dir still reports success",
+		ret === true,
+		`ret=${JSON.stringify(ret)}`,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// W12: non-win32 + an existing hkx.* entry -> the stale list is still corrected
+// (a broken override is platform-independent), but no new mirror entry is
+// created and bash is NOT swapped.
+// ---------------------------------------------------------------------------
+for (const plat of ["linux", "darwin"]) {
+	const destContent = JSON.stringify({
+		subagents: {
+			agentOverrides: {
+				"hkx.planner": { tools: ["read", "bash", "ctx_search"] },
+			},
+		},
+	});
+	const { threw, ret, out } = await runCase(plat, destContent, AGENT_DIR);
+	const overrides = out?.subagents?.agentOverrides;
+	check(
+		`W12: ${plat} refreshes an existing hkx override to the frontmatter list`,
+		threw === null &&
+			Array.isArray(overrides?.["hkx.planner"]?.tools) &&
+			overrides["hkx.planner"].tools.length === 8 &&
+			overrides["hkx.planner"].tools.includes("bash") &&
+			!overrides["hkx.planner"].tools.includes("powershell") &&
+			!overrides["hkx.planner"].tools.includes("ctx_search"),
+		`hkx.planner=${JSON.stringify(overrides?.["hkx.planner"])} threw=${String(threw)}`,
+	);
+	check(
+		`W12: ${plat} creates no new override entry`,
+		overrides?.scout === undefined && overrides?.["hkx.reviewer"] === undefined,
+		`overrides=${JSON.stringify(overrides)}`,
+	);
+	check(
+		`W12: ${plat} still reports success`,
+		ret === true,
+		`ret=${JSON.stringify(ret)}`,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// W13: provider-scoped pins (`agentOverridesByProvider.<provider>`) follow a
+// DIFFERENT contract from the flat tool map: the package owns the `hkx.*`
+// namespace there too, so a retired role's model/thinking pin is pruned from
+// EVERY provider map. `deepMerge` only overlays managed keys, so nothing else
+// would ever clear such a pin. Live pins and non-hkx keys are untouched, and
+// tools are never duplicated into a provider map.
+// ---------------------------------------------------------------------------
+{
+	const destContent = JSON.stringify({
+		subagents: {
+			agentOverridesByProvider: {
+				meme: {
+					"hkx.retired-agent": { model: "meme/gone", thinking: "high" },
+					"hkx.planner": { model: "meme/deepseek-v4.1-flash", thinking: "high" },
+					"custom-extra": { model: "meme/custom" },
+				},
+				"other-provider": {
+					"hkx.retired-agent": { model: "other/gone" },
+					"hkx.reviewer": { model: "other/live", thinking: "low" },
+				},
+			},
+		},
+	});
+	const { threw, ret, out } = await runCase("win32", destContent, AGENT_DIR);
+	const byProvider = out?.subagents?.agentOverridesByProvider;
+	check(
+		"W13: prunes a retired hkx.* pin from every provider map",
+		threw === null &&
+			isPlainObjectLocal(byProvider) &&
+			byProvider.meme?.["hkx.retired-agent"] === undefined &&
+			byProvider["other-provider"]?.["hkx.retired-agent"] === undefined,
+		`byProvider=${JSON.stringify(byProvider)} threw=${String(threw)}`,
+	);
+	check(
+		"W13: keeps live provider pins verbatim",
+		byProvider?.meme?.["hkx.planner"]?.model === "meme/deepseek-v4.1-flash" &&
+			byProvider?.meme?.["hkx.planner"]?.thinking === "high" &&
+			byProvider?.["other-provider"]?.["hkx.reviewer"]?.model === "other/live" &&
+			byProvider?.["other-provider"]?.["hkx.reviewer"]?.thinking === "low",
+		`byProvider=${JSON.stringify(byProvider)}`,
+	);
+	check(
+		"W13: keeps non-hkx provider keys",
+		byProvider?.meme?.["custom-extra"]?.model === "meme/custom",
+		`byProvider=${JSON.stringify(byProvider)}`,
+	);
+	check(
+		"W13: does not duplicate tools into a provider map",
+		byProvider?.meme?.["hkx.planner"]?.tools === undefined &&
+			Array.isArray(out?.subagents?.agentOverrides?.["hkx.planner"]?.tools),
+		`byProvider=${JSON.stringify(byProvider)} overrides=${JSON.stringify(out?.subagents?.agentOverrides)}`,
+	);
+	check(
+		"W13: still reports success",
+		ret === true,
+		`ret=${JSON.stringify(ret)}`,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// W14: pruning the last entry of a provider map drops the map itself, so a
+// retired role cannot leave `agentOverridesByProvider.<provider>: {}` behind.
+// ---------------------------------------------------------------------------
+{
+	const destContent = JSON.stringify({
+		subagents: {
+			agentOverridesByProvider: {
+				meme: { "hkx.retired-agent": { model: "meme/gone" } },
+			},
+		},
+	});
+	const { threw, ret, out } = await runCase("win32", destContent, AGENT_DIR);
+	check(
+		"W14: drops a provider map emptied by the prune",
+		threw === null && out?.subagents?.agentOverridesByProvider === undefined,
+		`subagents=${JSON.stringify(out?.subagents)} threw=${String(threw)}`,
+	);
+	check(
+		"W14: the flat tool map still lands",
+		Array.isArray(out?.subagents?.agentOverrides?.["hkx.planner"]?.tools),
+		`overrides=${JSON.stringify(out?.subagents?.agentOverrides)}`,
+	);
+	check("W14: still reports success", ret === true, `ret=${JSON.stringify(ret)}`);
+}
+
+// ---------------------------------------------------------------------------
+// W15: the provider-pin prune is platform-independent. A retired role is
+// pruned on linux too, while no new flat mirror entry is created there.
+// ---------------------------------------------------------------------------
+for (const plat of ["linux", "darwin"]) {
+	const destContent = JSON.stringify({
+		subagents: {
+			agentOverridesByProvider: {
+				meme: {
+					"hkx.retired-agent": { model: "meme/gone" },
+					"hkx.planner": { model: "meme/deepseek-v4.1-flash" },
+				},
+			},
+		},
+	});
+	const { threw, ret, out } = await runCase(plat, destContent, AGENT_DIR);
+	check(
+		`W15: ${plat} prunes a retired provider pin`,
+		threw === null &&
+			out?.subagents?.agentOverridesByProvider?.meme?.["hkx.retired-agent"] === undefined &&
+			out?.subagents?.agentOverridesByProvider?.meme?.["hkx.planner"]?.model ===
+				"meme/deepseek-v4.1-flash",
+		`byProvider=${JSON.stringify(out?.subagents?.agentOverridesByProvider)} threw=${String(threw)}`,
+	);
+	check(
+		`W15: ${plat} creates no new flat override entry`,
+		out?.subagents?.agentOverrides === undefined,
+		`overrides=${JSON.stringify(out?.subagents?.agentOverrides)}`,
+	);
+	check(
+		`W15: ${plat} still reports success`,
+		ret === true,
+		`ret=${JSON.stringify(ret)}`,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// W16: a live model pin does not have to occur in the managed model pool.
+// Provider maps are operator-owned except for retired-role pruning, so an
+// older or otherwise unmanaged model id survives every install platform.
+// ---------------------------------------------------------------------------
+for (const plat of ["win32", "linux", "darwin"]) {
+	const destContent = JSON.stringify({
+		subagents: {
+			agentOverridesByProvider: {
+				meme: {
+					"hkx.planner": { model: "meme/deepseek-v4-flash", thinking: "minimal" },
+				},
+			},
+		},
+	});
+	const { threw, ret, out } = await runCase(plat, destContent, AGENT_DIR);
+	const planner = out?.subagents?.agentOverridesByProvider?.meme?.["hkx.planner"];
+	check(
+		`W16: ${plat} preserves an unmanaged live model pin`,
+		threw === null && planner?.model === "meme/deepseek-v4-flash" && planner?.thinking === "minimal",
+		`planner=${JSON.stringify(planner)} threw=${String(threw)}`,
+	);
+	check(
+		`W16: ${plat} does not inject tools into the provider pin`,
+		planner?.tools === undefined,
+		`planner=${JSON.stringify(planner)}`,
+	);
+	check(`W16: ${plat} still reports success`, ret === true, `ret=${JSON.stringify(ret)}`);
+}
+
+// ---------------------------------------------------------------------------
+// W17: a malformed provider container is operator-owned and must survive an
+// unrelated flat-tool refresh. Pi-subagents, not this installer, reports it.
+// ---------------------------------------------------------------------------
+{
+	const destContent = JSON.stringify({
+		subagents: {
+			agentOverridesByProvider: "operator-invalid",
+		},
+	});
+	const { threw, ret, out } = await runCase("win32", destContent, AGENT_DIR);
+	check(
+		"W17: preserves a malformed provider container during a flat-tool refresh",
+		threw === null &&
+			out?.subagents?.agentOverridesByProvider === "operator-invalid" &&
+			Array.isArray(out?.subagents?.agentOverrides?.["hkx.planner"]?.tools),
+		`subagents=${JSON.stringify(out?.subagents)} threw=${String(threw)}`,
+	);
+	check("W17: still reports success", ret === true, `ret=${JSON.stringify(ret)}`);
 }
 
 for (const p of pass) console.log("ok:", p);

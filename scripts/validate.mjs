@@ -1423,6 +1423,58 @@ async function main() {
 					);
 				}
 			}
+			// Package-owned per-provider pins: `agentOverridesByProvider.<provider>`
+			// keys the `hkx.*` fleet by runtime name. A pin naming an agent that no
+			// `agents/*.md` defines is SILENTLY pruned at install time
+			// (install.mjs syncHkxSubagentOverrides), so the drift would otherwise
+			// be invisible — catch it here instead. Provider blocks also never
+			// carry `tools`: a tool list is not provider-specific, so it belongs in
+			// the flat `subagents.agentOverrides` map the installer derives.
+			const pinnedByProvider = agentSettings.subagents?.agentOverridesByProvider;
+			if (pinnedByProvider !== undefined) {
+				if (
+					!pinnedByProvider ||
+					typeof pinnedByProvider !== "object" ||
+					Array.isArray(pinnedByProvider)
+				) {
+					errors.push(
+						"configs/agent-settings.json: subagents.agentOverridesByProvider must be an object keyed by provider",
+					);
+				} else {
+					const agentFileNames = new Set(
+						(await collectMdFiles(path.join(root, "agents"))).map((p) =>
+							path.basename(p, ".md"),
+						),
+					);
+					for (const [provider, map] of Object.entries(pinnedByProvider)) {
+						if (!map || typeof map !== "object" || Array.isArray(map)) {
+							errors.push(
+								`configs/agent-settings.json: subagents.agentOverridesByProvider.${provider} must be an object keyed by agent`,
+							);
+							continue;
+						}
+						for (const [agentKey, override] of Object.entries(map)) {
+							if (
+								agentKey.startsWith("hkx.") &&
+								!agentFileNames.has(agentKey.slice("hkx.".length))
+							) {
+								errors.push(
+									`configs/agent-settings.json: subagents.agentOverridesByProvider.${provider}.${agentKey} has no matching agents/${agentKey.slice(4)}.md (the installer would prune it)`,
+								);
+							}
+							if (
+								override &&
+								typeof override === "object" &&
+								Object.hasOwn(override, "tools")
+							) {
+								errors.push(
+									`configs/agent-settings.json: subagents.agentOverridesByProvider.${provider}.${agentKey} must not set tools (a tool list is not provider-specific; use subagents.agentOverrides)`,
+								);
+							}
+						}
+					}
+				}
+			}
 			// Managed codemode default: the overlay pins mode "on" so large tool
 			// sets stay out of the model's direct tool declarations (deferred
 			// exposure via the codemode tool). Permissive check: only validates

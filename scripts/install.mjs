@@ -25,7 +25,12 @@
  * - package.json pi.extensions -> ~/.pi/agent/extensions/
  * - configs/agent-settings.json
  *                            -> deep-merge into ~/.pi/agent/settings.json
- *                              (managed keys: packages, portable defaults)
+ *                              (managed keys: packages, portable defaults;
+ *                               `subagents.agentOverrides` for this package's
+ *                               own `hkx.*` agents is refreshed from their
+ *                               frontmatter — plus win32 bash->powershell — so
+ *                               a removed tool cannot linger and break runs,
+ *                               and retired `hkx.*` keys are pruned)
  * - configs/keybindings.json -> merge managed actions into
  *                              ~/.pi/agent/keybindings.json
  *                              (preserve non-managed operator bindings)
@@ -543,12 +548,12 @@ const WINDOWS_AGENT_SETTINGS_DEFAULTS = {
 };
 
 /**
- * Build Windows tool overrides for pi-subagents discovered agents by scanning
- * the installed hkx agent definitions (`~/.pi/agent/agents/hkx/*.md`), not by
- * hard-coding a role name. Each agent keeps its own declared tool set, with the
- * native `bash` shell replaced by `powershell` (the shell available on win32).
- * Agents already carrying `powershell` or that do not use a shell are left
- * unchanged. These are machine-local, so they are never versioned in
+ * Build pi-subagents tool overrides for the installed hkx agent definitions
+ * (`~/.pi/agent/agents/hkx/*.md`) by scanning them, not by hard-coding a role
+ * name. Each agent keeps its own declared tool set; on win32 the native `bash`
+ * shell is replaced by `powershell` (the shell that platform provides). Agents
+ * already carrying `powershell` or that do not use a shell are left unchanged.
+ * These are machine-local, so they are never versioned in
  * configs/agent-settings.json — they come from the OS the install runs on.
  *
  * The returned keys are the pi-subagents RUNTIME names (`<package>.<name>`, or
@@ -558,15 +563,18 @@ const WINDOWS_AGENT_SETTINGS_DEFAULTS = {
  *
  * Returns `{ runtimeName: { tools: [...] } }` keyed by runtime name.
  */
-async function buildWindowsSubagentOverrides(agentsDir) {
+async function buildSubagentOverrides(agentsDir, options) {
+	const platform =
+		options?.platform ??
+		(typeof process !== "undefined" ? process.platform : undefined);
 	const overrides = {};
 	let names;
 	try {
 		names = await fs.readdir(agentsDir);
 	} catch (err) {
 		// Missing/unreadable agent dir is not a settings failure: nothing to
-		// seed. Callers must not treat this as a merge error.
-		console.warn(`Skipping Windows subagent overrides (cannot read ${agentsDir}): ${err.message}`);
+		// sync. Callers must not treat this as a merge error.
+		console.warn(`Skipping subagent overrides (cannot read ${agentsDir}): ${err.message}`);
 		return overrides;
 	}
 
@@ -586,8 +594,11 @@ async function buildWindowsSubagentOverrides(agentsDir) {
 		const pkg = parseAgentFrontmatterPackage(text);
 		const runtimeName = pkg ? `${pkg}.${localName}` : localName;
 		// Swap the native shell for the Windows shell; keep every other tool.
-		const windowsTools = rawTools.map((t) => (t === "bash" ? "powershell" : t));
-		overrides[runtimeName] = { tools: windowsTools };
+		const tools =
+			platform === "win32"
+				? rawTools.map((t) => (t === "bash" ? "powershell" : t))
+				: [...rawTools];
+		overrides[runtimeName] = { tools };
 	}
 	return overrides;
 }
@@ -639,16 +650,37 @@ function parseAgentFrontmatterTools(text) {
 }
 
 /**
- * Seed Windows subagent tool overrides into a settings object in place,
- * keyed by agent name from the scan. Each agent's `tools` list is set ONLY
- * when that agent has none yet (seed-if-missing): an operator who already
- * configured a tool list for a given agent keeps theirs, and unrelated
- * agentOverrides keys are untouched. Missing nested objects are created so a
- * fresh install still lands the per-agent defaults.
+ * Sync this package's own subagent tool overrides into a settings object in
+ * place. `hkx.*` agent definitions are package-owned: their frontmatter `tools`
+ * list is the source of truth, so an override written by an earlier install
+ * must not outlive a frontmatter change. A stale entry is not cosmetic —
+ * pi-subagents treats `tools` as a strict allowlist for the child, so an
+ * override naming a tool the agent can no longer load fails the run outright
+ * ("child tools were unavailable: ctx_search").
+ *
+ * Contract:
+ * - A scanned `hkx.*` agent refreshes `agentOverrides[key].tools` to the
+ *   derived list; other keys inside that entry (operator fields) are kept.
+ * - A new `hkx.*` entry is created only on win32, where the `bash` ->
+ *   `powershell` swap makes the entry load-bearing. Elsewhere the frontmatter
+ *   list already works, so no redundant mirror is written.
+ * - A `hkx.*` entry whose agent definition is gone is deleted (retired agent).
+ * - The same retirement prune runs over `agentOverridesByProvider.<provider>`,
+ *   where per-role model/thinking pins live: a pinned `hkx.*` key outliving its
+ *   agent definition is the same class of stale package-owned entry, and
+ *   `deepMerge` never deletes a dest-only key, so nothing else would clear it.
+ *   An emptied provider map is dropped rather than left as a `{}` scaffold.
+ *   Tools are NOT written there — a tool list is not provider-specific.
+ * - Non-`hkx.` keys (other packages, operator-only agents) are never touched,
+ *   a malformed provider map is left for pi-subagents to report, and an
+ *   empty/failed agent scan touches nothing at all.
  */
-function seedWindowsSubagentOverrides(target, overrides) {
+function syncHkxSubagentOverrides(target, overrides, options) {
+	const platform =
+		options?.platform ??
+		(typeof process !== "undefined" ? process.platform : undefined);
 	// Nothing derived from the agent dir -> leave subagents untouched (no
-	// empty agentOverrides scaffold on a blank dest).
+	// empty agentOverrides scaffold on a blank dest, no pruning on a scan miss).
 	const entries = Object.entries(overrides || {});
 	if (entries.length === 0) return;
 
@@ -657,18 +689,72 @@ function seedWindowsSubagentOverrides(target, overrides) {
 	const agentOverrides = isPlainObject(subagents.agentOverrides)
 		? subagents.agentOverrides
 		: {};
+	// Provider-scoped pins (model/thinking) are pruned but never written: a tool
+	// list does not depend on the provider, so it belongs in the flat map above.
+	const providerMaps = isPlainObject(subagents.agentOverridesByProvider)
+		? subagents.agentOverridesByProvider
+		: null;
+	// Only real mutations set this; an untouched settings object must not gain an
+	// empty `subagents.agentOverrides` scaffold on a platform that seeds nothing.
+	let changed = false;
 
 	for (const [agentName, override] of entries) {
-		if (!isPlainObject(agentOverrides[agentName])) {
+		if (isPlainObject(agentOverrides[agentName])) {
+			agentOverrides[agentName].tools = [...override.tools];
+			changed = true;
+			continue;
+		}
+		if (platform === "win32") {
 			agentOverrides[agentName] = {
 				tools: [...override.tools],
 			};
-		} else if (agentOverrides[agentName].tools === undefined) {
-			agentOverrides[agentName].tools = [...override.tools];
+			changed = true;
 		}
 	}
 
-	subagents.agentOverrides = agentOverrides;
+	// Retired agents: this package owns the `hkx.` namespace, so a key without a
+	// matching definition would otherwise break every future run of that name.
+	for (const agentName of Object.keys(agentOverrides)) {
+		if (!agentName.startsWith("hkx.")) continue;
+		if (agentName in overrides) continue;
+		delete agentOverrides[agentName];
+		changed = true;
+	}
+
+	// Same retirement prune for the provider-scoped pins. deepMerge only ever
+	// overlays managed keys, so a removed `hkx.*` role would keep its model pin
+	// in the operator's settings forever without this.
+	for (const [provider, map] of Object.entries(providerMaps ?? {})) {
+		// A malformed map is pi-subagents' error to report, not ours to repair.
+		if (!isPlainObject(map)) continue;
+		for (const agentName of Object.keys(map)) {
+			if (!agentName.startsWith("hkx.")) continue;
+			if (agentName in overrides) continue;
+			delete map[agentName];
+			changed = true;
+		}
+		if (Object.keys(map).length === 0) {
+			// An empty provider map carries no pin at all; drop it instead of
+			// leaving a `{}` behind in the operator's settings.
+			delete providerMaps[provider];
+			changed = true;
+		}
+	}
+
+	if (!changed) return;
+	if (Object.keys(agentOverrides).length > 0) {
+		subagents.agentOverrides = agentOverrides;
+	} else {
+		// Every entry was a retired agent we just pruned: no empty scaffold.
+		delete subagents.agentOverrides;
+	}
+	if (providerMaps) {
+		if (Object.keys(providerMaps).length > 0) {
+			subagents.agentOverridesByProvider = providerMaps;
+		} else {
+			delete subagents.agentOverridesByProvider;
+		}
+	}
 	target.subagents = subagents;
 }
 
@@ -685,10 +771,13 @@ function seedWindowsSubagentOverrides(target, overrides) {
  * pi-tool-display overlays).
  *
  * Optional `options.agentsDir` points at the installed hkx agent directory;
- * when platform is win32 and it is set, per-agent `subagents.agentOverrides`
- * tool lists (bash -> powershell) are derived from those agent definitions and
- * seeded under `subagents.agentOverrides.<name>.tools` (seed-if-missing per
- * agent). Tests pass a temp agent dir; the install path passes the hkx dir.
+ * when it is set, per-agent `subagents.agentOverrides` tool lists are derived
+ * from those agent definitions and synced under
+ * `subagents.agentOverrides.<name>.tools` (see syncHkxSubagentOverrides: this
+ * package's own agents are refreshed on every install, new entries are only
+ * created on win32 where they carry the bash -> powershell swap, and retired
+ * `hkx.*` keys are pruned). Tests pass a temp agent dir; the install path
+ * passes the hkx dir.
  *
  * Returns `true` on success, `false` on a read/parse failure. The caller must
  * push a label into failed[] on `false` so the install path cannot silently
@@ -756,9 +845,9 @@ async function mergeAgentSettings(srcPath, destPath, options) {
 
 	// Windows-only machine-local defaults, seeded only when the operator has
 	// not already set them. deepMerge already carries a pre-existing dest
-	// shellPath/defaultTools and any agentOverrides through (they are not
-	// managed keys), so this is a documented seed-if-missing fallback, not an
-	// overwrite.
+	// shellPath/defaultTools through (they are not managed keys), so this is a
+	// documented seed-if-missing fallback, not an overwrite. agentOverrides are
+	// synced separately below (package-owned, not seed-if-missing).
 	if (platform === "win32") {
 		if (next.shellPath === undefined) {
 			next.shellPath = WINDOWS_AGENT_SETTINGS_DEFAULTS.shellPath;
@@ -766,15 +855,17 @@ async function mergeAgentSettings(srcPath, destPath, options) {
 		if (next.defaultTools === undefined) {
 			next.defaultTools = [...WINDOWS_AGENT_SETTINGS_DEFAULTS.defaultTools];
 		}
-		// Per-agent Windows tool overrides, derived from the installed hkx
-		// agent definitions (bash -> powershell), seeded only for agents the
-		// operator has not already configured. Requires the scanned agent dir.
-		if (options?.agentsDir) {
-			const subagentOverrides = await buildWindowsSubagentOverrides(
-				options.agentsDir,
-			);
-			seedWindowsSubagentOverrides(next, subagentOverrides);
-		}
+	}
+
+	// Per-agent tool overrides, derived from the installed hkx agent definitions
+	// (bash -> powershell on win32). These are package-owned: refreshing them on
+	// every install is what keeps a removed frontmatter tool from breaking the
+	// run. Runs on every platform so a stale entry cannot survive an OS switch.
+	if (options?.agentsDir) {
+		const subagentOverrides = await buildSubagentOverrides(options.agentsDir, {
+			platform,
+		});
+		syncHkxSubagentOverrides(next, subagentOverrides, { platform });
 	}
 
 	await fs.writeFile(destPath, `${JSON.stringify(next, null, 2)}\n`, "utf-8");

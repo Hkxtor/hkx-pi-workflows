@@ -15,6 +15,7 @@ Use this page when you need to decide **which doc to open**, not when you need t
 | Which skill should win when several could match? | `skill-routing.md` |
 | Should this be a language rule or a runtime extension? | `language-hooks.md` |
 | How do I wire a classifier / decision model (Jev, StartLux) and call it from `codemode`? | `classifier-models.md` |
+| Should we adopt SoL-Pi mechanisms alongside Magic Context? | `research/sol-pi-recommendations.md` |
 | How does instinct inventory + evolve work (Linux/Windows)? | `instinct-evolve-plan.md` + skill `instinct-evolve` |
 | Which agents have a command/skill entrance (ECC port status)? | `command-agent-map.md` (formal map); `command-agent-map-checklist.md` (M1/M2 audit trail) |
 | Where is the closed Unified Memory PRD (vault vs instinct vs OM)? | `prds/unified-memory-instinct-om.prd.md` + skill `unified-memory` |
@@ -134,6 +135,18 @@ Read this when you need to decide:
 - the maintainer workflow for promoting a pilot into a shipped surface
 
 This is an **advisory research record, not a shipped surface** — nothing here is installed or adopted.
+
+### `research/sol-pi-recommendations.md`
+
+Decision record for adopting or rejecting individual SoL-Pi mechanisms alongside Magic Context.
+Read this when you need:
+
+- the compaction-ownership decision and per-mechanism recommendations
+- compatibility guardrails for Action Fusion and ObservationPack pilots
+- the data-boundary constraint on remote evidence reduction
+- the promotion gate from an isolated pilot to a shipped package surface
+
+This is also **advisory only**: it does not install SoL-Pi or change operator configuration.
 
 ## Outside This Directory
 
