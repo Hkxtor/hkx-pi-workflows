@@ -771,6 +771,12 @@ async function main() {
 			errors.push(
 				"configs/pi-permission-system/config.json: missing permission block",
 			);
+		} else if (permissionConfig.yoloMode !== undefined) {
+			// Retired runtime knob: pi-permission-system still parses it, but warns
+			// on every session start that it is no longer read.
+			errors.push(
+				"configs/pi-permission-system/config.json: retired key yoloMode (auto-approve is per session: pi --auto-approve or /permission-system:auto-approve)",
+			);
 		}
 	} catch (err) {
 		if (err && err.code !== "ENOENT") {
