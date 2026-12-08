@@ -417,10 +417,16 @@ if (typeof toolHandler !== "function") {
 console.log(JSON.stringify({ ok, bad }));
 process.exit(bad.length ? 1 : 0);
 `;
+	// The runtime block asserts denial message text, so the child must run with
+	// GateGuard enabled regardless of the operator's session env: an
+	// HKX_GATEGUARD=off export would make the handler return undefined and
+	// empty every reason, failing checks that have nothing to do with the code.
+	const childEnv = { ...process.env };
+	delete childEnv.HKX_GATEGUARD;
 	const strip = spawnSync(
 		process.execPath,
 		["--experimental-strip-types", "--input-type=module", "-e", script],
-		{ encoding: "utf8", cwd: root },
+		{ encoding: "utf8", cwd: root, env: childEnv },
 	);
 	check(
 		"real: strip-types runnable",
